@@ -117,6 +117,12 @@ io.on("connection", (socket) => {
     socket.to(currRoom).emit("tv-slide", payload);
   });
 
+  // Live PC screen share metadata so peers know which room TV & trackId to render
+  socket.on("tv-share", (payload) => {
+    if (!currRoom || !payload?.roomId) return;
+    socket.to(currRoom).emit("tv-share", { ...payload, presenterId: socket.id });
+  });
+
   socket.on("disconnect", () => {
     if (currRoom && users[currRoom] && users[currRoom][socket.id]) {
       const data = users[currRoom][socket.id];
