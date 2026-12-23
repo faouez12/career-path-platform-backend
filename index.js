@@ -18,6 +18,9 @@ app.get("/", (req, res) => {
 
 const users = {};
 const roomLocks = {};
+// Single source of truth per room TV: activeTvState[campusId][tvRoomId] =
+//   { kind: "stream", presenterId, videoTrackId } | { kind: "slide", presenterId, dataUrl }
+const activeTvState = {};
 const admins = new Set();
 
 const generateId = () => {
@@ -33,7 +36,6 @@ io.on("connection", (socket) => {
   let currRoom = null;
 
   socket.on("join", (room) => {
-    // Always allow joining a named room (auto-create on first join so PC & phone match!)
     const targetRoom = typeof room === "string" && room.trim() ? room.trim() : generateId();
     if (currRoom && currRoom !== targetRoom) {
       socket.leave(currRoom);
@@ -50,10 +52,30 @@ io.on("connection", (socket) => {
 
     socket.emit("joined-room", currRoom);
 
-    // Send current door lock states to the joining client
+    // Replay current door lock states to the joining client
     if (roomLocks[currRoom]) {
       for (const [subRoomId, locked] of Object.entries(roomLocks[currRoom])) {
         socket.emit("room-lock", { roomId: subRoomId, locked });
+      }
+    }
+
+    // Replay active TV states (live PC screen shares & phone slides) to late joiners!
+    if (activeTvState[currRoom]) {
+      for (const [tvRoomId, state] of Object.entries(activeTvState[currRoom])) {
+        if (state.kind === "stream") {
+          socket.emit("tv-share", {
+            roomId: tvRoomId,
+            presenterId: state.presenterId,
+            videoTrackId: state.videoTrackId,
+            active: true,
+          });
+        } else if (state.kind === "slide") {
+          socket.emit("tv-slide", {
+            roomId: tvRoomId,
+            presenterId: state.presenterId,
+            dataUrl: state.dataUrl,
+          });
+        }
       }
     }
   });
@@ -63,7 +85,6 @@ io.on("connection", (socket) => {
     if (!currRoom) return;
     if (!users[currRoom]) users[currRoom] = {};
     users[currRoom][socket.id] = data;
-    // Immediately push movement updates to peers for smooth 60 FPS interpolation
     socket.to(currRoom).emit("user-moved", { id: socket.id, ...data });
   });
 
@@ -95,15 +116,15 @@ io.on("connection", (socket) => {
     socket.to(currRoom).emit("chat-message", msg);
   });
 
-  // WebRTC signaling relay (for live voice / camera / screen share between peers)
-  socket.on("webrtc-offer", ({ to, offer }) => {
+  // WebRTC signaling relay (forwards trackMeta so receivers classify cam vs. screen deterministically!)
+  socket.on("webrtc-offer", ({ to, offer, trackMeta }) => {
     if (!to || !offer) return;
-    io.to(to).emit("webrtc-offer", { from: socket.id, offer });
+    io.to(to).emit("webrtc-offer", { from: socket.id, offer, trackMeta });
   });
 
-  socket.on("webrtc-answer", ({ to, answer }) => {
+  socket.on("webrtc-answer", ({ to, answer, trackMeta }) => {
     if (!to || !answer) return;
-    io.to(to).emit("webrtc-answer", { from: socket.id, answer });
+    io.to(to).emit("webrtc-answer", { from: socket.id, answer, trackMeta });
   });
 
   socket.on("webrtc-ice", ({ to, candidate }) => {
@@ -111,31 +132,102 @@ io.on("connection", (socket) => {
     io.to(to).emit("webrtc-ice", { from: socket.id, candidate });
   });
 
-  // Mobile-friendly TV slide / photo presenter broadcast
+  // Single presenter per TV: newest slide replaces any previous slide or PC stream
   socket.on("tv-slide", (payload) => {
     if (!currRoom || !payload?.roomId) return;
-    socket.to(currRoom).emit("tv-slide", payload);
+    if (!activeTvState[currRoom]) activeTvState[currRoom] = {};
+    const prev = activeTvState[currRoom][payload.roomId];
+
+    if (prev && prev.presenterId !== socket.id) {
+      io.to(prev.presenterId).emit("tv-taken-over", { roomId: payload.roomId });
+    }
+
+    if (payload.dataUrl) {
+      activeTvState[currRoom][payload.roomId] = {
+        kind: "slide",
+        presenterId: socket.id,
+        dataUrl: payload.dataUrl,
+      };
+      // Tell everyone (including clearing any active PC screen share on this TV)
+      socket.to(currRoom).emit("tv-share", { roomId: payload.roomId, active: false });
+      socket.to(currRoom).emit("tv-slide", {
+        roomId: payload.roomId,
+        presenterId: socket.id,
+        dataUrl: payload.dataUrl,
+      });
+    } else if (prev && prev.presenterId === socket.id) {
+      delete activeTvState[currRoom][payload.roomId];
+      socket.to(currRoom).emit("tv-slide", { roomId: payload.roomId, dataUrl: null });
+    }
   });
 
-  // Live PC screen share metadata so peers know which room TV & trackId to render
+  // Single presenter per TV: newest PC screen share replaces any previous stream or phone slide
   socket.on("tv-share", (payload) => {
     if (!currRoom || !payload?.roomId) return;
-    socket.to(currRoom).emit("tv-share", { ...payload, presenterId: socket.id });
+    if (!activeTvState[currRoom]) activeTvState[currRoom] = {};
+    const prev = activeTvState[currRoom][payload.roomId];
+
+    if (payload.active) {
+      if (prev && prev.presenterId !== socket.id) {
+        io.to(prev.presenterId).emit("tv-taken-over", { roomId: payload.roomId });
+      }
+      activeTvState[currRoom][payload.roomId] = {
+        kind: "stream",
+        presenterId: socket.id,
+        videoTrackId: payload.videoTrackId || null,
+      };
+      // Clear any previous slide on this TV
+      socket.to(currRoom).emit("tv-slide", { roomId: payload.roomId, dataUrl: null });
+      socket.to(currRoom).emit("tv-share", {
+        roomId: payload.roomId,
+        presenterId: socket.id,
+        videoTrackId: payload.videoTrackId || null,
+        active: true,
+      });
+    } else if (prev && prev.presenterId === socket.id) {
+      delete activeTvState[currRoom][payload.roomId];
+      socket.to(currRoom).emit("tv-share", {
+        roomId: payload.roomId,
+        presenterId: socket.id,
+        active: false,
+      });
+    }
   });
 
   socket.on("disconnect", () => {
-    if (currRoom && users[currRoom] && users[currRoom][socket.id]) {
-      const data = users[currRoom][socket.id];
-      socket.broadcast.to(currRoom).emit("user-disconnected", {
-        socketId: socket.id,
-        peerId: data?.peerId,
-      });
-      delete users[currRoom][socket.id];
+    if (currRoom) {
+      // Clear any room TV this user was presenting on
+      if (activeTvState[currRoom]) {
+        for (const [tvRoomId, state] of Object.entries(activeTvState[currRoom])) {
+          if (state.presenterId === socket.id) {
+            delete activeTvState[currRoom][tvRoomId];
+            if (state.kind === "stream") {
+              socket.to(currRoom).emit("tv-share", {
+                roomId: tvRoomId,
+                presenterId: socket.id,
+                active: false,
+              });
+            } else {
+              socket.to(currRoom).emit("tv-slide", { roomId: tvRoomId, dataUrl: null });
+            }
+          }
+        }
+      }
+
+      if (users[currRoom] && users[currRoom][socket.id]) {
+        const data = users[currRoom][socket.id];
+        socket.broadcast.to(currRoom).emit("user-disconnected", {
+          socketId: socket.id,
+          peerId: data?.peerId,
+        });
+        delete users[currRoom][socket.id];
+      }
     }
     admins.delete(socket.id);
     if (currRoom && users[currRoom] && Object.keys(users[currRoom]).length === 0) {
       delete users[currRoom];
       delete roomLocks[currRoom];
+      delete activeTvState[currRoom];
       console.log("deleted room:", currRoom);
     }
   });
