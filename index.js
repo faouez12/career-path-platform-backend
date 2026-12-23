@@ -18,48 +18,148 @@ app.get("/", (req, res) => {
 
 const users = {};
 const roomLocks = {};
-// Single source of truth per room TV: activeTvState[campusId][tvRoomId] =
-//   { kind: "stream", presenterId, videoTrackId } | { kind: "slide", presenterId, dataUrl }
+// Single source of truth per room TV: activeTvState[campusId][tvRoomId]
 const activeTvState = {};
+// Room metadata: roomMeta[code] = { code, name, isPrivate, password, ownerId, permanent }
+const roomMeta = {
+  "main-campus": {
+    code: "main-campus",
+    name: "Main Campus",
+    isPrivate: false,
+    password: null,
+    ownerId: null,
+    permanent: true,
+  },
+};
 const admins = new Set();
 
-const generateId = () => {
-  const characters = "abcdefghijklmnopqrstuvwxyz0123456789";
-  let randomCode = "";
-  for (let i = 0; i < 6; i++) {
-    randomCode += characters.charAt(Math.floor(Math.random() * characters.length));
+const normalizeCode = (raw) =>
+  String(raw || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+
+const generateCode = () => {
+  const digits = "0123456789";
+  let code = "";
+  for (let i = 0; i < 4; i++) {
+    code += digits.charAt(Math.floor(Math.random() * digits.length));
   }
-  return randomCode;
+  return code;
 };
 
 io.on("connection", (socket) => {
   let currRoom = null;
 
-  socket.on("join", (room) => {
-    const targetRoom = typeof room === "string" && room.trim() ? room.trim() : generateId();
-    if (currRoom && currRoom !== targetRoom) {
+  // Create a new room with custom name, short code, and optional password
+  socket.on("create-room", (payload, ack) => {
+    const name = String(payload?.name || "").trim() || "Study Room";
+    const desired = normalizeCode(payload?.code);
+    let code = desired || generateCode();
+    if (!desired) {
+      while (roomMeta[code]) code = generateCode();
+    } else if (roomMeta[code]) {
+      ack?.({ ok: false, error: "CODE_TAKEN", message: `Room code "${code}" is already in use.` });
+      return;
+    }
+
+    const isPrivate = Boolean(payload?.isPrivate);
+    const password = isPrivate ? String(payload?.password || "").trim() : null;
+    if (isPrivate && !password) {
+      ack?.({ ok: false, error: "PASSWORD_REQUIRED", message: "Please set a password for a private room." });
+      return;
+    }
+
+    roomMeta[code] = {
+      code,
+      name,
+      isPrivate,
+      password,
+      ownerId: socket.id,
+      permanent: false,
+    };
+    if (!users[code]) users[code] = {};
+    console.log(socket.id, "created room:", code, isPrivate ? "(private)" : "(public)");
+    ack?.({ ok: true, code, name, isPrivate });
+  });
+
+  // Check if a room exists before navigating / prompt for password if private
+  socket.on("check-room", (payload, ack) => {
+    const code = normalizeCode(typeof payload === "string" ? payload : payload?.code);
+    const meta = roomMeta[code];
+    if (!meta) {
+      ack?.({ exists: false, code });
+      return;
+    }
+    const count = users[code] ? Object.keys(users[code]).length : 0;
+    ack?.({
+      exists: true,
+      code: meta.code,
+      name: meta.name,
+      isPrivate: meta.isPrivate,
+      count,
+    });
+  });
+
+  // List active public rooms for the Room Hub directory
+  socket.on("list-public-rooms", (ack) => {
+    const list = Object.values(roomMeta)
+      .filter((m) => !m.isPrivate)
+      .map((m) => ({
+        code: m.code,
+        name: m.name,
+        count: users[m.code] ? Object.keys(users[m.code]).length : 0,
+        permanent: Boolean(m.permanent),
+      }));
+    ack?.(list);
+  });
+
+  // Strict join: rejects missing rooms (ROOM_NOT_FOUND) and bad passwords (WRONG_PASSWORD)
+  socket.on("join", (payload, ack) => {
+    const rawCode = typeof payload === "string" ? payload : payload?.code;
+    const password = typeof payload === "object" && payload ? String(payload.password || "").trim() : "";
+    const code = normalizeCode(rawCode);
+
+    if (!code || !roomMeta[code]) {
+      socket.emit("join-error", { code, error: "ROOM_NOT_FOUND" });
+      ack?.({ ok: false, error: "ROOM_NOT_FOUND" });
+      return;
+    }
+
+    const meta = roomMeta[code];
+    if (meta.isPrivate && meta.ownerId !== socket.id && password !== meta.password) {
+      socket.emit("join-error", {
+        code,
+        name: meta.name,
+        error: "WRONG_PASSWORD",
+      });
+      ack?.({ ok: false, error: "WRONG_PASSWORD", name: meta.name });
+      return;
+    }
+
+    if (currRoom && currRoom !== code) {
       socket.leave(currRoom);
     }
-    currRoom = targetRoom;
+    currRoom = code;
     socket.join(currRoom);
-    if (!users[currRoom]) {
-      users[currRoom] = {};
-      admins.add(socket.id);
-      console.log(socket.id, "created room:", currRoom);
-    } else {
-      console.log(socket.id, "joined room:", currRoom);
-    }
+    if (!users[currRoom]) users[currRoom] = {};
 
-    socket.emit("joined-room", currRoom);
+    socket.emit("joined-room", {
+      code: meta.code,
+      name: meta.name,
+      isPrivate: meta.isPrivate,
+    });
+    ack?.({ ok: true, code: meta.code, name: meta.name, isPrivate: meta.isPrivate });
 
-    // Replay current door lock states to the joining client
+    // Replay current door lock states
     if (roomLocks[currRoom]) {
       for (const [subRoomId, locked] of Object.entries(roomLocks[currRoom])) {
         socket.emit("room-lock", { roomId: subRoomId, locked });
       }
     }
 
-    // Replay active TV states (live PC screen shares & phone slides) to late joiners!
+    // Replay active TV states to late joiners
     if (activeTvState[currRoom]) {
       for (const [tvRoomId, state] of Object.entries(activeTvState[currRoom])) {
         if (state.kind === "stream") {
@@ -116,7 +216,6 @@ io.on("connection", (socket) => {
     socket.to(currRoom).emit("chat-message", msg);
   });
 
-  // WebRTC signaling relay (forwards trackMeta so receivers classify cam vs. screen deterministically!)
   socket.on("webrtc-offer", ({ to, offer, trackMeta }) => {
     if (!to || !offer) return;
     io.to(to).emit("webrtc-offer", { from: socket.id, offer, trackMeta });
@@ -132,7 +231,6 @@ io.on("connection", (socket) => {
     io.to(to).emit("webrtc-ice", { from: socket.id, candidate });
   });
 
-  // Single presenter per TV: newest slide replaces any previous slide or PC stream
   socket.on("tv-slide", (payload) => {
     if (!currRoom || !payload?.roomId) return;
     if (!activeTvState[currRoom]) activeTvState[currRoom] = {};
@@ -148,7 +246,6 @@ io.on("connection", (socket) => {
         presenterId: socket.id,
         dataUrl: payload.dataUrl,
       };
-      // Tell everyone (including clearing any active PC screen share on this TV)
       socket.to(currRoom).emit("tv-share", { roomId: payload.roomId, active: false });
       socket.to(currRoom).emit("tv-slide", {
         roomId: payload.roomId,
@@ -161,7 +258,6 @@ io.on("connection", (socket) => {
     }
   });
 
-  // Single presenter per TV: newest PC screen share replaces any previous stream or phone slide
   socket.on("tv-share", (payload) => {
     if (!currRoom || !payload?.roomId) return;
     if (!activeTvState[currRoom]) activeTvState[currRoom] = {};
@@ -176,7 +272,6 @@ io.on("connection", (socket) => {
         presenterId: socket.id,
         videoTrackId: payload.videoTrackId || null,
       };
-      // Clear any previous slide on this TV
       socket.to(currRoom).emit("tv-slide", { roomId: payload.roomId, dataUrl: null });
       socket.to(currRoom).emit("tv-share", {
         roomId: payload.roomId,
@@ -196,7 +291,6 @@ io.on("connection", (socket) => {
 
   socket.on("disconnect", () => {
     if (currRoom) {
-      // Clear any room TV this user was presenting on
       if (activeTvState[currRoom]) {
         for (const [tvRoomId, state] of Object.entries(activeTvState[currRoom])) {
           if (state.presenterId === socket.id) {
@@ -228,7 +322,11 @@ io.on("connection", (socket) => {
       delete users[currRoom];
       delete roomLocks[currRoom];
       delete activeTvState[currRoom];
-      console.log("deleted room:", currRoom);
+      // Keep permanent default lobby (`main-campus`) alive forever; clean up temporary rooms
+      if (roomMeta[currRoom] && !roomMeta[currRoom].permanent) {
+        delete roomMeta[currRoom];
+        console.log("deleted room:", currRoom);
+      }
     }
   });
 
